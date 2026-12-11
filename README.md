@@ -45,12 +45,23 @@ npm run dev
 ```
 Open `http://localhost:3000`.
 
-### 3. Tests & Evaluation
+### 3. Tests, QQP Evaluation & Load Testing
 ```bash
 cd backend
 pytest -v
 python ../eval/benchmark.py
+python ../eval/qqp_benchmark.py          # Threshold sweep (0.80–0.92) on QQP pairs
+python ../eval/qqp_benchmark.py --hf --live --threshold 0.84  # Live HF QQP + real Gemini/Groq APIs
+python ../eval/load_test.py --requests 200 --concurrency 20  # Throughput & p95/p99
 ```
+
+### Measured Benchmarks
+- **Live HuggingFace QQP (`hf-qqp-40`, `gemini-embedding-001`, threshold `0.84`)**:
+  - **Cache Hit Rate**: `66.7%` | **False-Hit Rate**: `14.3%` | **Precision**: `66.7%`
+  - **Hit Latency**: p50 `1319.5 ms` / p95 `1717.7 ms` (includes remote embedding API call)
+  - **Miss Latency**: p50 `3031.8 ms` / p95 `3367.8 ms` (~56% p50 latency reduction)
+- **Async Concurrency Load Test (`200` requests, `concurrency=20`, single uvicorn worker)**:
+  - **Throughput**: `73.5 req/s` | **Error Rate**: `0.00%` | **p50 / p95**: `258.2 ms` / `302.1 ms`
 
 ## Free-Tier Deployment
 

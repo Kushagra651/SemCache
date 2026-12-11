@@ -114,15 +114,15 @@ class EmbeddingService:
         if self.settings.embedding_mode == "local":
             return "local-hybrid-512"
         if self.settings.gemini_api_key and self.settings.embedding_mode in ("auto", "gemini"):
-            return "gemini-text-embedding-004"
+            return "gemini-embedding-001"
         return "local-hybrid-512"
 
     async def embed(self, text: str) -> tuple[np.ndarray, str]:
         """Return (normalized float32 vector, backend_used)."""
-        if self.active_backend == "gemini-text-embedding-004":
+        if self.active_backend == "gemini-embedding-001":
             try:
                 vec = await self._embed_gemini(text)
-                return vec, "gemini-text-embedding-004"
+                return vec, "gemini-embedding-001"
             except Exception:
                 # Graceful fallback to local embedder if Gemini embedding fails
                 pass
@@ -131,10 +131,10 @@ class EmbeddingService:
     async def _embed_gemini(self, text: str) -> np.ndarray:
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"text-embedding-004:embedContent?key={self.settings.gemini_api_key}"
+            f"gemini-embedding-001:embedContent?key={self.settings.gemini_api_key}"
         )
         payload = {
-            "model": "models/text-embedding-004",
+            "model": "models/gemini-embedding-001",
             "content": {"parts": [{"text": text}]},
         }
         async with httpx.AsyncClient(timeout=5.0) as client:

@@ -164,8 +164,8 @@ class ProviderGateway:
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise ProviderTransientError(f"Groq network/timeout: {exc}") from exc
 
-        if resp.status_code == 429 or resp.status_code >= 500:
-            raise ProviderTransientError(f"Groq HTTP {resp.status_code}")
+        if resp.status_code == 429 or resp.status_code == 404 or resp.status_code >= 500:
+            raise ProviderTransientError(f"Groq HTTP {resp.status_code}: {resp.text[:120]}")
         resp.raise_for_status()
         data = resp.json()
         text = data["choices"][0]["message"]["content"].strip()
@@ -197,8 +197,8 @@ class ProviderGateway:
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise ProviderTransientError(f"Gemini network/timeout: {exc}") from exc
 
-        if resp.status_code == 429 or resp.status_code >= 500:
-            raise ProviderTransientError(f"Gemini HTTP {resp.status_code}")
+        if resp.status_code == 429 or resp.status_code == 404 or resp.status_code >= 500:
+            raise ProviderTransientError(f"Gemini HTTP {resp.status_code}: {resp.text[:120]}")
         resp.raise_for_status()
         data = resp.json()
         candidates = data.get("candidates", [])
