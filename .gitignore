@@ -1,0 +1,28 @@
+# Python / Backend
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.db
+*.sqlite
+*.sqlite3
+
+# Node / Next.js Frontend
+node_modules/
+.next/
+out/
+next-env.d.ts
+npm-debug.log*
+
+# Environment & Secrets (keep .env.example tracked)
+.env
+.env.local
+.env.*.local
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
