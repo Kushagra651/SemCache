@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from app.cache import SemanticCache
 from app.config import Settings
 from app.embedder import EmbeddingService
+from app.guard import has_entity_or_number_mismatch
 from app.main import create_app
 from app.router import ComplexityRoutingStrategy
 
@@ -158,3 +159,20 @@ def test_api_query_cache_hit_and_fallback(tmp_settings: Settings) -> None:
     assert m["total_requests"] == 4
     assert m["cache_hits"] == 1
     assert m["fallbacks"] == 1
+
+
+def test_entity_and_number_guard() -> None:
+    mismatch1, _ = has_entity_or_number_mismatch(
+        "Explain HTTP 429 rate limiting", "Explain HTTP 503 rate limiting"
+    )
+    assert mismatch1 is True
+
+    mismatch2, _ = has_entity_or_number_mismatch(
+        "What is the capital of France?", "What is the capital of Germany?"
+    )
+    assert mismatch2 is True
+
+    mismatch3, _ = has_entity_or_number_mismatch(
+        "What is semantic caching?", "Explain how semantic caching works"
+    )
+    assert mismatch3 is False

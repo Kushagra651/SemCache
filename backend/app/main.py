@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Query
@@ -54,10 +55,26 @@ class BenchmarkRequest(BaseModel):
 
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     settings = settings_override or get_settings()
+
+    embedder = EmbeddingService(settings)
+    cache = SemanticCache(settings)
+    router = ComplexityRoutingStrategy(threshold=settings.complexity_threshold)
+    gateway = ProviderGateway(settings)
+    obs = ObservabilityStore(settings)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        # Warm up ONNX embedder at startup so the first user request doesn't pay cold-start
+        if embedder.active_backend == "onnx-bge-small-en-v1.5":
+            await embedder.embed("warmup")
+        yield
+        cache.flush_dirty_hits()
+
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
         description="Semantic Caching & Complexity-Based LLM Router",
+        lifespan=lifespan,
     )
 
     app.add_middleware(
@@ -67,12 +84,6 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-
-    embedder = EmbeddingService(settings)
-    cache = SemanticCache(settings)
-    router = ComplexityRoutingStrategy(threshold=settings.complexity_threshold)
-    gateway = ProviderGateway(settings)
-    obs = ObservabilityStore(settings)
 
     # Store singletons on app.state for testability
     app.state.settings = settings
@@ -95,7 +106,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         similarity = 0.0
         matched_prompt: str | None = None
         if req.cache_enabled:
-            lookup = await cache.lookup(vec, threshold=req.similarity_threshold)
+            lookup = await cache.lookup(
+                vec, threshold=req.similarity_threshold, query_text=req.prompt
+            )
             similarity = lookup.similarity
             matched_prompt = lookup.nearest_prompt
             if lookup.hit and lookup.entry is not None:

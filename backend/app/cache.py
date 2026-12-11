@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from app.config import Settings
+from app.guard import has_entity_or_number_mismatch
 
 
 @dataclass
@@ -35,13 +36,15 @@ class CacheLookupResult:
     similarity: float
     entry: CacheEntry | None = None
     nearest_prompt: str | None = None
+    guard_rejected_reason: str | None = None
 
 
 class SemanticCache:
     """
     Cache-Aside Semantic Cache:
     - In-memory L2-normalized NumPy matrix for <1ms cosine similarity lookup
-    - SQLite persistence so cached vectors & responses survive container restarts
+    - Numeric/Entity false-hit guard
+    - SQLite WAL persistence with write-behind hit_count batching
     - TTL expiration + bounded LRU eviction
     """
 
@@ -50,6 +53,7 @@ class SemanticCache:
         self._lock = asyncio.Lock()
         self._entries: list[CacheEntry] = []
         self._matrix: np.ndarray | None = None
+        self._dirty_hits: dict[str, tuple[int, float]] = {}
         self._db_path = Path(settings.sqlite_db_path)
         self._init_db()
         self._load_from_db()
@@ -57,6 +61,8 @@ class SemanticCache:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         return conn
 
     def _init_db(self) -> None:
@@ -135,7 +141,22 @@ class SemanticCache:
             )
             conn.commit()
 
-    async def lookup(self, query_vec: np.ndarray, threshold: float) -> CacheLookupResult:
+    def flush_dirty_hits(self) -> None:
+        """Write-behind batch flush of hit counts to SQLite outside the lookup hot path."""
+        if not self._dirty_hits:
+            return
+        batch = list(self._dirty_hits.items())
+        self._dirty_hits.clear()
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE semantic_cache SET hit_count = ?, last_accessed_at = ? WHERE id = ?",
+                [(hits, ts, eid) for eid, (hits, ts) in batch],
+            )
+            conn.commit()
+
+    async def lookup(
+        self, query_vec: np.ndarray, threshold: float, query_text: str | None = None
+    ) -> CacheLookupResult:
         async with self._lock:
             now = time.time()
             self._purge_expired_unlocked(now)
@@ -163,26 +184,37 @@ class SemanticCache:
 
             best_sim = max(0.0, min(1.0, best_sim))
             if best_sim >= threshold:
+                if query_text:
+                    mismatch, reason = has_entity_or_number_mismatch(query_text, best_entry.prompt)
+                    if mismatch:
+                        return CacheLookupResult(
+                            hit=False,
+                            similarity=round(best_sim, 4),
+                            nearest_prompt=best_entry.prompt,
+                            guard_rejected_reason=reason,
+                        )
+
                 best_entry.hit_count += 1
                 best_entry.last_accessed_at = now
-                with self._connect() as conn:
-                    conn.execute(
-                        "UPDATE semantic_cache SET hit_count = ?, last_accessed_at = ? WHERE id = ?",
-                        (best_entry.hit_count, now, best_entry.id),
-                    )
-                    conn.commit()
+                self._dirty_hits[best_entry.id] = (best_entry.hit_count, now)
+                should_flush = len(self._dirty_hits) >= 25
+            else:
                 return CacheLookupResult(
-                    hit=True,
+                    hit=False,
                     similarity=round(best_sim, 4),
-                    entry=best_entry,
                     nearest_prompt=best_entry.prompt,
                 )
 
-            return CacheLookupResult(
-                hit=False,
-                similarity=round(best_sim, 4),
-                nearest_prompt=best_entry.prompt,
-            )
+        # Flush outside the async lock if batch threshold reached
+        if should_flush:
+            await asyncio.to_thread(self.flush_dirty_hits)
+
+        return CacheLookupResult(
+            hit=True,
+            similarity=round(best_sim, 4),
+            entry=best_entry,
+            nearest_prompt=best_entry.prompt,
+        )
 
     async def store(
         self,

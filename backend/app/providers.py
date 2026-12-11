@@ -26,6 +26,35 @@ class LLMResult:
     fallback_reason: str | None = None
 
 
+class CircuitBreaker:
+    """Per-provider circuit breaker: CLOSED -> OPEN after N failures -> HALF_OPEN after cooldown."""
+
+    def __init__(self, failure_threshold: int = 3, recovery_seconds: float = 30.0) -> None:
+        self.failure_threshold = failure_threshold
+        self.recovery_seconds = recovery_seconds
+        self._failures: dict[str, int] = {}
+        self._opened_at: dict[str, float] = {}
+
+    def allow(self, provider: str) -> bool:
+        opened = self._opened_at.get(provider)
+        if opened is None:
+            return True
+        if (time.monotonic() - opened) >= self.recovery_seconds:
+            # Allow one HALF_OPEN probe
+            return True
+        return False
+
+    def record_success(self, provider: str) -> None:
+        self._failures[provider] = 0
+        self._opened_at.pop(provider, None)
+
+    def record_failure(self, provider: str) -> None:
+        count = self._failures.get(provider, 0) + 1
+        self._failures[provider] = count
+        if count >= self.failure_threshold:
+            self._opened_at[provider] = time.monotonic()
+
+
 def _estimate_tokens(text: str) -> int:
     # ~4 chars per token heuristic
     return max(1, (len(text) + 3) // 4)
@@ -79,6 +108,7 @@ class ProviderGateway:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.breaker = CircuitBreaker(failure_threshold=3, recovery_seconds=30.0)
 
     def configured_providers(self) -> list[str]:
         providers: list[str] = []
@@ -100,17 +130,23 @@ class ProviderGateway:
         fallback_reason: str | None = None
 
         for idx, provider in enumerate(chain):
+            if not simulate_provider_error and not self.breaker.allow(provider):
+                fallback_reason = f"Circuit OPEN for {provider}"
+                continue
             try:
                 if simulate_provider_error and idx == 0:
                     raise ProviderTransientError(
                         f"Simulated 429 Too Many Requests from primary provider ({provider})"
                     )
                 result = await self._call_provider(provider, prompt, tier)
+                self.breaker.record_success(provider)
                 if idx > 0:
                     result.fallback_triggered = True
                     result.fallback_reason = fallback_reason
                 return result
             except ProviderTransientError as exc:
+                if not (simulate_provider_error and idx == 0):
+                    self.breaker.record_failure(provider)
                 fallback_reason = str(exc)
                 continue
 

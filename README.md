@@ -56,12 +56,17 @@ python ../eval/load_test.py --requests 200 --concurrency 20  # Throughput & p95/
 ```
 
 ### Measured Benchmarks
-- **Live HuggingFace QQP (`hf-qqp-40`, `gemini-embedding-001`, threshold `0.84`)**:
-  - **Cache Hit Rate**: `66.7%` | **False-Hit Rate**: `14.3%` | **Precision**: `66.7%`
-  - **Hit Latency**: p50 `1319.5 ms` / p95 `1717.7 ms` (includes remote embedding API call)
-  - **Miss Latency**: p50 `3031.8 ms` / p95 `3367.8 ms` (~56% p50 latency reduction)
-- **Async Concurrency Load Test (`200` requests, `concurrency=20`, single uvicorn worker)**:
-  - **Throughput**: `73.5 req/s` | **Error Rate**: `0.00%` | **p50 / p95**: `258.2 ms` / `302.1 ms`
+- **1,000-Pair HuggingFace QQP Threshold Sweep (`hf-qqp-1000`, `onnx-bge-small-en-v1.5` + Numeric/Entity Guard)**:
+  | Threshold | Hit Rate | False-Hit Rate (Guarded) | Raw False-Hit (No Guard) | Precision | Hit p50 |
+  |---:|---:|---:|---:|---:|---:|
+  | `0.80` | `72.2%` | `21.7%` | `35.2%` | `61.8%` | `7.53 ms` |
+  | `0.84` | `65.7%` | `15.2%` | `24.5%` | `67.8%` | `7.45 ms` |
+  | `0.88` | `57.2%` | `8.6%` | `14.1%` | `76.3%` | `7.48 ms` |
+  | `0.92` | `42.2%` | `4.2%` | `6.4%` | `83.1%` | `7.48 ms` |
+- **Live Gemini API QQP Baseline (`hf-qqp-40`, `gemini-embedding-001`, threshold `0.84`)**:
+  - **Hit p50**: `1319.5 ms` vs. **Miss p50**: `3031.8 ms` (~56% reduction; ONNX reduces hit p50 further to `7.48 ms`).
+- **Async Concurrency Load Test (`200` requests, `concurrency=20`, single uvicorn worker, `onnx-bge-small-en-v1.5`)**:
+  - **Throughput**: `68.0 req/s` | **Error Rate**: `0.00%` | **p50 / p95 / p99**: `277.7 ms` / `373.8 ms` / `392.2 ms`
 
 ## Free-Tier Deployment
 

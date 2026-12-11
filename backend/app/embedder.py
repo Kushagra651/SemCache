@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 import re
@@ -103,30 +104,75 @@ def _hash_feature(feature: str, dim: int) -> tuple[int, float]:
 
 
 class EmbeddingService:
-    """Generates L2-normalized embeddings via Gemini text-embedding-004 or fast local numpy fallback."""
+    """
+    Generates L2-normalized embeddings using:
+      1. In-process ONNX `BAAI/bge-small-en-v1.5` via fastembed (<15ms, 384d) when available
+      2. Gemini `gemini-embedding-001` when GEMINI_API_KEY is configured
+      3. Zero-dependency `local-hybrid-512` fallback
+    """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.dim = settings.embedding_dim
+        self._onnx_model = None
+        self._onnx_available = self._check_onnx()
+
+    @staticmethod
+    def _check_onnx() -> bool:
+        try:
+            import fastembed  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+    def _get_onnx_model(self):
+        if self._onnx_model is None:
+            from fastembed import TextEmbedding
+            self._onnx_model = TextEmbedding(
+                model_name="BAAI/bge-small-en-v1.5",
+                threads=2,
+            )
+        return self._onnx_model
 
     @property
     def active_backend(self) -> str:
-        if self.settings.embedding_mode == "local":
+        mode = self.settings.embedding_mode.lower()
+        if mode == "local":
             return "local-hybrid-512"
-        if self.settings.gemini_api_key and self.settings.embedding_mode in ("auto", "gemini"):
+        if mode == "gemini" and self.settings.gemini_api_key:
+            return "gemini-embedding-001"
+        if mode in ("auto", "onnx") and self._onnx_available:
+            return "onnx-bge-small-en-v1.5"
+        if self.settings.gemini_api_key and mode == "auto":
             return "gemini-embedding-001"
         return "local-hybrid-512"
 
     async def embed(self, text: str) -> tuple[np.ndarray, str]:
         """Return (normalized float32 vector, backend_used)."""
-        if self.active_backend == "gemini-embedding-001":
+        backend = self.active_backend
+        if backend == "onnx-bge-small-en-v1.5":
+            try:
+                vec = await asyncio.to_thread(self._embed_onnx_sync, text)
+                return vec, "onnx-bge-small-en-v1.5"
+            except Exception:
+                pass
+        if backend == "gemini-embedding-001" or (
+            self.settings.gemini_api_key and self.settings.embedding_mode == "auto"
+        ):
             try:
                 vec = await self._embed_gemini(text)
                 return vec, "gemini-embedding-001"
             except Exception:
-                # Graceful fallback to local embedder if Gemini embedding fails
                 pass
         return self.embed_local(text), "local-hybrid-512"
+
+    def _embed_onnx_sync(self, text: str) -> np.ndarray:
+        model = self._get_onnx_model()
+        vec = np.asarray(next(model.embed([text])), dtype=np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm > 0:
+            vec /= norm
+        return vec
 
     async def _embed_gemini(self, text: str) -> np.ndarray:
         url = (
