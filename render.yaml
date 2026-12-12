@@ -15,5 +15,7 @@ services:
         value: "0.88"
       - key: CACHE_TTL_SECONDS
         value: "3600"
+      - key: EMBEDDING_MODE
+        value: "gemini"
       - key: CORS_ORIGINS
         value: "*"
