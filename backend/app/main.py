@@ -207,7 +207,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     tier=decision.tier,
                     simulate_provider_error=req.simulate_provider_error,
                 )
-                if req.cache_enabled:
+                # Never poison persistent semantic cache with degraded simulated-backup text
+                if req.cache_enabled and llm_res.provider != "simulated-backup":
                     await cache.store(
                         prompt=req.prompt,
                         response=llm_res.text,

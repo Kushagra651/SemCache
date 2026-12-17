@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import time
 from dataclasses import dataclass
 
@@ -12,7 +13,57 @@ from app.router import RouteTier
 
 
 class ProviderTransientError(Exception):
-    """Raised on 429 rate-limit, 5xx, or timeout to trigger automatic failover."""
+    """Raised on 429 rate-limit, 404 retired model, 5xx, or timeout to trigger automatic failover."""
+
+
+# Known retired upstream model IDs automatically remapped even if set in old deployment env vars
+_DEPRECATED_MODEL_REMAP: dict[str, str] = {
+    "llama-3.1-8b-instant": "qwen/qwen3.8-27b",
+    "llama3-8b-8192": "qwen/qwen3.8-27b",
+    "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
+    "llama3-70b-8192": "openai/gpt-oss-120b",
+    "gemini-1.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.0-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite": "gemini-3.5-flash-lite",
+}
+
+_NON_CHAT_MODEL_TOKENS = (
+    "whisper",
+    "guard",
+    "safeguard",
+    "orpheus",
+    "tts",
+    "embed",
+    "image",
+    "lyria",
+    "banana",
+    "transcribe",
+    "robotics",
+    "computer-use",
+)
+
+
+def _normalize_model_id(model_id: str, default: str) -> str:
+    cleaned = (model_id or "").strip()
+    if not cleaned:
+        return default
+    return _DEPRECATED_MODEL_REMAP.get(cleaned, cleaned)
+
+
+def _dedup_chain(candidates: list[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in candidates:
+        if item and item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return ordered
+
+
+def _is_chat_text_model(model_id: str) -> bool:
+    low = model_id.lower()
+    return not any(tok in low for tok in _NON_CHAT_MODEL_TOKENS)
 
 
 @dataclass
@@ -116,13 +167,17 @@ _SIMULATED_KNOWLEDGE: list[tuple[tuple[str, ...], str]] = [
 
 class ProviderGateway:
     """
-    Executes LLM inference with automatic primary <-> backup provider failover
-    on HTTP 429 / 5xx / timeout errors.
+    Executes LLM inference with:
+      1. Automatic in-provider model self-healing on HTTP 404 (retired model IDs + live /models discovery)
+      2. Automatic primary <-> backup provider failover on HTTP 429 / 5xx / timeout errors
     """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.breaker = CircuitBreaker(failure_threshold=3, recovery_seconds=30.0)
+        self._retired_models: set[str] = set()
+        self._discovered_groq: list[str] = []
+        self._discovered_gemini: list[str] = []
 
     def configured_providers(self) -> list[str]:
         providers: list[str] = []
@@ -189,88 +244,229 @@ class ProviderGateway:
             return await self._call_gemini(prompt, tier)
         return await self._call_simulated(prompt, tier, provider_label=provider)
 
+    def _groq_candidate_models(self, tier: RouteTier) -> list[str]:
+        if tier == "COMPLEX":
+            primary = _normalize_model_id(self.settings.groq_heavy_model, "openai/gpt-oss-120b")
+            base = [primary, "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+        else:
+            primary = _normalize_model_id(self.settings.groq_fast_model, "qwen/qwen3.8-27b")
+            base = [primary, "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+        return [m for m in _dedup_chain(base + self._discovered_groq) if m not in self._retired_models]
+
+    def _gemini_candidate_models(self, tier: RouteTier) -> list[str]:
+        raw = self.settings.gemini_heavy_model if tier == "COMPLEX" else self.settings.gemini_fast_model
+        primary = _normalize_model_id(raw, "gemini-3.5-flash-lite")
+        base = [primary, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemma-4-31b-it"]
+        return [m for m in _dedup_chain(base + self._discovered_gemini) if m not in self._retired_models]
+
+    async def _discover_groq_models(self, client: httpx.AsyncClient, headers: dict[str, str]) -> list[str]:
+        if self._discovered_groq:
+            return self._discovered_groq
+        try:
+            resp = await client.get("https://api.groq.com/openai/v1/models", headers=headers)
+            if resp.status_code == 200:
+                items = resp.json().get("data", [])
+                live = [
+                    m["id"]
+                    for m in items
+                    if isinstance(m, dict)
+                    and isinstance(m.get("id"), str)
+                    and _is_chat_text_model(m["id"])
+                    and m["id"] not in self._retired_models
+                ]
+                self._discovered_groq = live
+        except Exception:
+            pass
+        return self._discovered_groq
+
+    async def _discover_gemini_models(self, client: httpx.AsyncClient) -> list[str]:
+        if self._discovered_gemini:
+            return self._discovered_gemini
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models?key={self.settings.gemini_api_key}"
+            resp = await client.get(url)
+            if resp.status_code == 200:
+                models = resp.json().get("models", [])
+                live: list[str] = []
+                for m in models:
+                    methods = m.get("supportedGenerationMethods", [])
+                    name = str(m.get("name", "")).replace("models/", "")
+                    if (
+                        "generateContent" in methods
+                        and name
+                        and _is_chat_text_model(name)
+                        and name not in self._retired_models
+                    ):
+                        live.append(name)
+                # Prefer low-latency flash-lite models first
+                live.sort(key=lambda n: (0 if "flash-lite" in n else 1 if "flash" in n else 2, n))
+                self._discovered_gemini = live
+        except Exception:
+            pass
+        return self._discovered_gemini
+
     async def _call_groq(self, prompt: str, tier: RouteTier) -> LLMResult:
-        model = "llama-3.3-70b-versatile" if tier == "COMPLEX" else "llama-3.1-8b-instant"
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.settings.groq_api_key}",
             "Content-Type": "application/json",
         }
-        payload = {
-            "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "You are a concise, accurate senior engineering assistant.",
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.2 if tier == "SIMPLE" else 0.35,
-            "max_tokens": 512 if tier == "COMPLEX" else 220,
-        }
+        candidates = self._groq_candidate_models(tier)
+        last_error = "No active Groq chat models available"
+
         try:
             async with httpx.AsyncClient(timeout=self.settings.provider_timeout_seconds) as client:
-                resp = await client.post(url, headers=headers, json=payload)
+                if not candidates:
+                    candidates = await self._discover_groq_models(client, headers)
+
+                tried: set[str] = set()
+                idx = 0
+                while idx < len(candidates):
+                    model = candidates[idx]
+                    idx += 1
+                    if model in tried:
+                        continue
+                    tried.add(model)
+
+                    # Reasoning models (gpt-oss-*) consume budget on reasoning tokens; keep non-reasoning <1000 OTPM
+                    is_reasoning = "gpt-oss" in model.lower()
+                    max_toks = 1024 if is_reasoning else (512 if tier == "COMPLEX" else 300)
+
+                    payload = {
+                        "model": model,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": "You are a concise, accurate senior engineering assistant.",
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        "temperature": 0.2 if tier == "SIMPLE" else 0.35,
+                        "max_tokens": max_toks,
+                    }
+                    resp = await client.post(url, headers=headers, json=payload)
+
+                    if resp.status_code in (400, 404):
+                        body_low = resp.text.lower()
+                        if resp.status_code == 404 or "model" in body_low or "decommissioned" in body_low:
+                            self._retired_models.add(model)
+                            last_error = f"Groq HTTP {resp.status_code} ({model}): {resp.text[:120]}"
+                            if idx >= len(candidates):
+                                extra = await self._discover_groq_models(client, headers)
+                                for em in extra:
+                                    if em not in tried:
+                                        candidates.append(em)
+                            continue
+
+                    if resp.status_code == 429:
+                        # Per-model rate limit (TPM/OTPM): try next Groq model bucket before failing over to Gemini
+                        last_error = f"Groq HTTP 429 ({model}): {resp.text[:120]}"
+                        if idx < len(candidates):
+                            continue
+                        raise ProviderTransientError(last_error)
+
+                    if resp.status_code in (401, 403) or resp.status_code >= 500:
+                        raise ProviderTransientError(f"Groq HTTP {resp.status_code}: {resp.text[:120]}")
+
+                    resp.raise_for_status()
+                    data = resp.json()
+                    raw_content = data["choices"][0]["message"].get("content") or ""
+                    text = re.sub(r"<think>[\s\S]*?</think>", "", raw_content).strip()
+                    if not text:
+                        last_error = f"Groq empty completion from {model}"
+                        continue
+
+                    usage = data.get("usage", {})
+                    return LLMResult(
+                        text=text,
+                        model=model,
+                        provider="groq",
+                        tokens_prompt=int(usage.get("prompt_tokens", _estimate_tokens(prompt))),
+                        tokens_completion=int(usage.get("completion_tokens", _estimate_tokens(text))),
+                    )
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise ProviderTransientError(f"Groq network/timeout: {exc}") from exc
 
-        if resp.status_code == 429 or resp.status_code == 404 or resp.status_code >= 500:
-            raise ProviderTransientError(f"Groq HTTP {resp.status_code}: {resp.text[:120]}")
-        resp.raise_for_status()
-        data = resp.json()
-        text = data["choices"][0]["message"]["content"].strip()
-        usage = data.get("usage", {})
-        return LLMResult(
-            text=text,
-            model=model,
-            provider="groq",
-            tokens_prompt=int(usage.get("prompt_tokens", _estimate_tokens(prompt))),
-            tokens_completion=int(usage.get("completion_tokens", _estimate_tokens(text))),
-        )
+        raise ProviderTransientError(last_error)
 
     async def _call_gemini(self, prompt: str, tier: RouteTier) -> LLMResult:
-        model = "gemini-2.5-flash"
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={self.settings.gemini_api_key}"
-        )
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.2 if tier == "SIMPLE" else 0.35,
-                "maxOutputTokens": 512 if tier == "COMPLEX" else 220,
-            },
-        }
+        candidates = self._gemini_candidate_models(tier)
+        last_error = "No active Gemini chat models available"
+
         try:
             async with httpx.AsyncClient(timeout=self.settings.provider_timeout_seconds) as client:
-                resp = await client.post(url, json=payload)
+                if not candidates:
+                    candidates = await self._discover_gemini_models(client)
+
+                tried: set[str] = set()
+                idx = 0
+                while idx < len(candidates):
+                    model = candidates[idx]
+                    idx += 1
+                    if model in tried:
+                        continue
+                    tried.add(model)
+
+                    url = (
+                        "https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{model}:generateContent?key={self.settings.gemini_api_key}"
+                    )
+                    payload = {
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "temperature": 0.2 if tier == "SIMPLE" else 0.35,
+                            "maxOutputTokens": 600 if tier == "COMPLEX" else 320,
+                        },
+                    }
+                    resp = await client.post(url, json=payload)
+
+                    if resp.status_code == 404:
+                        self._retired_models.add(model)
+                        last_error = f"Gemini HTTP 404 ({model}): {resp.text[:120]}"
+                        if idx >= len(candidates):
+                            extra = await self._discover_gemini_models(client)
+                            for em in extra:
+                                if em not in tried:
+                                    candidates.append(em)
+                        continue
+
+                    if resp.status_code == 429:
+                        last_error = f"Gemini HTTP 429 ({model}): {resp.text[:120]}"
+                        if idx < len(candidates):
+                            continue
+                        raise ProviderTransientError(last_error)
+
+                    if resp.status_code in (401, 403) or resp.status_code >= 500:
+                        raise ProviderTransientError(f"Gemini HTTP {resp.status_code}: {resp.text[:120]}")
+
+                    resp.raise_for_status()
+                    data = resp.json()
+                    cand_list = data.get("candidates", [])
+                    text = ""
+                    if cand_list:
+                        parts = cand_list[0].get("content", {}).get("parts", [])
+                        text = "".join(p.get("text", "") for p in parts).strip()
+                    if not text:
+                        last_error = f"Gemini empty completion from {model}"
+                        continue
+
+                    usage = data.get("usageMetadata", {})
+                    return LLMResult(
+                        text=text,
+                        model=model,
+                        provider="gemini",
+                        tokens_prompt=int(usage.get("promptTokenCount", _estimate_tokens(prompt))),
+                        tokens_completion=int(usage.get("candidatesTokenCount", _estimate_tokens(text))),
+                    )
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise ProviderTransientError(f"Gemini network/timeout: {exc}") from exc
 
-        if resp.status_code == 429 or resp.status_code == 404 or resp.status_code >= 500:
-            raise ProviderTransientError(f"Gemini HTTP {resp.status_code}: {resp.text[:120]}")
-        resp.raise_for_status()
-        data = resp.json()
-        candidates = data.get("candidates", [])
-        text = ""
-        if candidates:
-            parts = candidates[0].get("content", {}).get("parts", [])
-            text = "".join(p.get("text", "") for p in parts).strip()
-        if not text:
-            text = "No response text returned by Gemini."
-        usage = data.get("usageMetadata", {})
-        return LLMResult(
-            text=text,
-            model=model,
-            provider="gemini",
-            tokens_prompt=int(usage.get("promptTokenCount", _estimate_tokens(prompt))),
-            tokens_completion=int(usage.get("candidatesTokenCount", _estimate_tokens(text))),
-        )
+        raise ProviderTransientError(last_error)
 
     async def _call_simulated(
         self, prompt: str, tier: RouteTier, provider_label: str = "groq-sim"
     ) -> LLMResult:
-        # Realistic latency profile for Fast (8B) vs Heavy (70B)
+        # Realistic latency profile for Fast vs Heavy tier
         jitter = (int(hashlib.md5(prompt.encode()).hexdigest()[:4], 16) % 45) / 1000.0
         delay_s = (0.34 + jitter) if tier == "COMPLEX" else (0.09 + jitter * 0.5)
         await asyncio.sleep(delay_s)
@@ -293,13 +489,17 @@ class ProviderGateway:
             else:
                 answer = (
                     f"[Fast-Tier Response] Concise summary for \"{prompt[:80]}\": "
-                    "Processed via low-latency 8B inference path with minimal token overhead."
+                    "Processed via low-latency fast-tier inference path with minimal token overhead."
                 )
 
         if provider_label.startswith("gemini"):
-            model = "gemini-2.5-flash"
+            model = _normalize_model_id(self.settings.gemini_fast_model, "gemini-3.5-flash-lite")
         else:
-            model = "llama-3.3-70b-versatile" if tier == "COMPLEX" else "llama-3.1-8b-instant"
+            model = (
+                _normalize_model_id(self.settings.groq_heavy_model, "openai/gpt-oss-120b")
+                if tier == "COMPLEX"
+                else _normalize_model_id(self.settings.groq_fast_model, "qwen/qwen3.8-27b")
+            )
 
         return LLMResult(
             text=answer,

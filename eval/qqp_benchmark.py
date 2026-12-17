@@ -197,7 +197,7 @@ async def main() -> None:
 
     print(f"\n=== SemCache QQP Benchmark (dataset={source}, live={args.live}, cache_only={args.cache_only}) ===")
     print(
-        f"{'Thresh':>6} | {'HitRate%':>8} | {'FalseHit%':>9} | {'RawFH%':>7} | {'Prec%':>6} | "
+        f"{'Thresh':>6} | {'Recall%':>8} | {'FalseHit%':>9} | {'RawFH%':>7} | {'Prec%':>6} | "
         f"{'Hit p50':>8} | {'Miss p95':>8} | {'Backend'}"
     )
     print("-" * 88)

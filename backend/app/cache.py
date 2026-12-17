@@ -108,6 +108,9 @@ class SemanticCache:
         now = time.time()
         with self._connect() as conn:
             conn.execute("DELETE FROM semantic_cache WHERE expires_at <= ?", (now,))
+            # Purge any degraded simulated-backup responses if live cloud API keys are configured
+            if self.settings.groq_api_key or self.settings.gemini_api_key:
+                conn.execute("DELETE FROM semantic_cache WHERE provider = 'simulated-backup'")
             conn.commit()
             rows = conn.execute(
                 "SELECT * FROM semantic_cache ORDER BY last_accessed_at ASC"

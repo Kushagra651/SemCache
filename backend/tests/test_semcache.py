@@ -315,3 +315,42 @@ def test_openai_compatible_chat_completions_endpoint(tmp_settings: Settings) -> 
     r3 = client.post("/v1/chat/completions", json=payload, headers={"X-SemCache-Tenant": "team-beta"})
     assert r3.status_code == 200
     assert r3.headers["x-semcache-status"] == "FAST_ROUTE"
+
+
+def test_deprecated_model_remap_and_no_simulated_backup_cache_poisoning(tmp_path: Path) -> None:
+    from app.providers import ProviderGateway, _normalize_model_id
+
+    # 1. Retired Groq & Gemini model IDs auto-upgrade even if set in old env vars
+    assert _normalize_model_id("llama-3.1-8b-instant", "qwen/qwen3.8-27b") == "qwen/qwen3.8-27b"
+    assert _normalize_model_id("llama-3.3-70b-versatile", "openai/gpt-oss-120b") == "openai/gpt-oss-120b"
+    assert _normalize_model_id("gemini-2.5-flash", "gemini-3.5-flash-lite") == "gemini-3.5-flash-lite"
+
+    # 2. Degraded simulated-backup responses must NEVER be cached when real keys are configured
+    s = Settings(
+        sqlite_db_path=str(tmp_path / "no_poison.db"),
+        embedding_mode="local",
+        groq_api_key="dummy-groq",
+        gemini_api_key="",
+    )
+    app = create_app(s)
+
+    async def _degraded_generate(prompt: str, tier: str, simulate_provider_error: bool = False) -> LLMResult:
+        return LLMResult(
+            text="[Fast-Tier Response] simulated fallback",
+            model="qwen/qwen3.8-27b",
+            provider="simulated-backup",
+            tokens_prompt=10,
+            tokens_completion=10,
+            fallback_triggered=True,
+            fallback_reason="Upstream outage",
+        )
+
+    app.state.gateway.generate = AsyncMock(side_effect=_degraded_generate)
+    client = TestClient(app)
+
+    r = client.post("/api/v1/query", json={"prompt": "what is masked attention", "cache_enabled": True})
+    assert r.status_code == 200
+    assert r.json()["provider"] == "simulated-backup"
+    # Verify semantic cache was NOT poisoned with simulated-backup text
+    assert app.state.cache.size == 0
+
