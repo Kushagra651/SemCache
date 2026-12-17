@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 import time
@@ -12,6 +13,16 @@ import numpy as np
 
 from app.config import Settings
 from app.guard import has_entity_or_number_mismatch
+
+
+def compute_namespace(system_prompt: str | None = None, tenant_id: str | None = None) -> str:
+    """Partition cache entries by (tenant_id, system_prompt) to prevent cross-context collisions."""
+    sys_clean = (system_prompt or "").strip()
+    ten_clean = (tenant_id or "").strip()
+    if not sys_clean and not ten_clean:
+        return "default"
+    raw = f"tenant={ten_clean}||system={sys_clean}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass
@@ -28,6 +39,7 @@ class CacheEntry:
     expires_at: float
     last_accessed_at: float
     hit_count: int = 0
+    namespace: str = "default"
 
 
 @dataclass
@@ -42,8 +54,9 @@ class CacheLookupResult:
 class SemanticCache:
     """
     Cache-Aside Semantic Cache:
+    - Context-scoped namespace isolation (tenant + system prompt hash)
     - In-memory L2-normalized NumPy matrix for <1ms cosine similarity lookup
-    - Numeric/Entity false-hit guard
+    - Numeric, entity, negation & antonym false-hit guard
     - SQLite WAL persistence with write-behind hit_count batching
     - TTL expiration + bounded LRU eviction
     """
@@ -81,10 +94,14 @@ class SemanticCache:
                     created_at REAL NOT NULL,
                     expires_at REAL NOT NULL,
                     last_accessed_at REAL NOT NULL,
-                    hit_count INTEGER NOT NULL DEFAULT 0
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    namespace TEXT NOT NULL DEFAULT 'default'
                 )
                 """
             )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(semantic_cache)").fetchall()}
+            if "namespace" not in cols:
+                conn.execute("ALTER TABLE semantic_cache ADD COLUMN namespace TEXT NOT NULL DEFAULT 'default'")
             conn.commit()
 
     def _load_from_db(self) -> None:
@@ -99,6 +116,7 @@ class SemanticCache:
         self._entries = []
         for row in rows:
             vec = np.asarray(json.loads(row["embedding_json"]), dtype=np.float32)
+            ns = row["namespace"] if "namespace" in row.keys() else "default"
             self._entries.append(
                 CacheEntry(
                     id=row["id"],
@@ -113,6 +131,7 @@ class SemanticCache:
                     expires_at=float(row["expires_at"]),
                     last_accessed_at=float(row["last_accessed_at"]),
                     hit_count=int(row["hit_count"]),
+                    namespace=ns,
                 )
             )
         self._rebuild_matrix()
@@ -121,7 +140,6 @@ class SemanticCache:
         if not self._entries:
             self._matrix = None
             return
-        # Handle mixed embedding dimensions gracefully (e.g., if user switches between local 512d and Gemini 768d)
         dims = {e.embedding.shape[0] for e in self._entries}
         if len(dims) == 1:
             self._matrix = np.vstack([e.embedding for e in self._entries]).astype(np.float32)
@@ -155,7 +173,11 @@ class SemanticCache:
             conn.commit()
 
     async def lookup(
-        self, query_vec: np.ndarray, threshold: float, query_text: str | None = None
+        self,
+        query_vec: np.ndarray,
+        threshold: float,
+        query_text: str | None = None,
+        namespace: str = "default",
     ) -> CacheLookupResult:
         async with self._lock:
             now = time.time()
@@ -164,25 +186,24 @@ class SemanticCache:
                 return CacheLookupResult(hit=False, similarity=0.0)
 
             q_dim = query_vec.shape[0]
-            if self._matrix is not None and self._matrix.shape[1] == q_dim:
-                sims = self._matrix @ query_vec
-                best_idx = int(np.argmax(sims))
-                best_sim = float(sims[best_idx])
-                best_entry = self._entries[best_idx]
-            else:
-                # Filter entries matching query embedding dimension
-                compatible = [
-                    (idx, e) for idx, e in enumerate(self._entries) if e.embedding.shape[0] == q_dim
-                ]
-                if not compatible:
-                    return CacheLookupResult(hit=False, similarity=0.0)
-                mat = np.vstack([e.embedding for _, e in compatible])
-                sims = mat @ query_vec
-                rel_idx = int(np.argmax(sims))
-                best_sim = float(sims[rel_idx])
-                best_entry = compatible[rel_idx][1]
+            compatible_indices = [
+                idx
+                for idx, e in enumerate(self._entries)
+                if e.namespace == namespace and e.embedding.shape[0] == q_dim
+            ]
+            if not compatible_indices:
+                return CacheLookupResult(hit=False, similarity=0.0)
 
-            best_sim = max(0.0, min(1.0, best_sim))
+            if self._matrix is not None and self._matrix.shape[1] == q_dim:
+                sub_mat = self._matrix[compatible_indices]
+            else:
+                sub_mat = np.vstack([self._entries[idx].embedding for idx in compatible_indices])
+
+            sims = sub_mat @ query_vec
+            rel_idx = int(np.argmax(sims))
+            best_sim = max(0.0, min(1.0, float(sims[rel_idx])))
+            best_entry = self._entries[compatible_indices[rel_idx]]
+
             if best_sim >= threshold:
                 if query_text:
                     mismatch, reason = has_entity_or_number_mismatch(query_text, best_entry.prompt)
@@ -205,7 +226,6 @@ class SemanticCache:
                     nearest_prompt=best_entry.prompt,
                 )
 
-        # Flush outside the async lock if batch threshold reached
         if should_flush:
             await asyncio.to_thread(self.flush_dirty_hits)
 
@@ -226,6 +246,7 @@ class SemanticCache:
         tokens_used: int,
         embedding: np.ndarray,
         ttl_seconds: int | None = None,
+        namespace: str = "default",
     ) -> CacheEntry:
         async with self._lock:
             now = time.time()
@@ -243,51 +264,64 @@ class SemanticCache:
                 expires_at=now + ttl,
                 last_accessed_at=now,
                 hit_count=0,
+                namespace=namespace,
             )
 
-            # Evict LRU if at capacity
+            evict_id: str | None = None
             if len(self._entries) >= self.settings.max_cache_entries:
                 self._entries.sort(key=lambda e: e.last_accessed_at)
                 evict = self._entries.pop(0)
-                with self._connect() as conn:
-                    conn.execute("DELETE FROM semantic_cache WHERE id = ?", (evict.id,))
-                    conn.commit()
+                evict_id = evict.id
 
             self._entries.append(entry)
-            self._rebuild_matrix()
+            if (
+                evict_id is None
+                and self._matrix is not None
+                and self._matrix.shape[1] == entry.embedding.shape[0]
+            ):
+                self._matrix = np.vstack([self._matrix, entry.embedding[np.newaxis, :]])
+            else:
+                self._rebuild_matrix()
 
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO semantic_cache (
-                        id, prompt, response, model, provider, route,
-                        tokens_used, embedding_json, created_at, expires_at,
-                        last_accessed_at, hit_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        entry.id,
-                        entry.prompt,
-                        entry.response,
-                        entry.model,
-                        entry.provider,
-                        entry.route,
-                        entry.tokens_used,
-                        json.dumps(entry.embedding.tolist()),
-                        entry.created_at,
-                        entry.expires_at,
-                        entry.last_accessed_at,
-                        entry.hit_count,
-                    ),
-                )
-                conn.commit()
+            await asyncio.to_thread(self._persist_store_sync, entry, evict_id)
             return entry
+
+    def _persist_store_sync(self, entry: CacheEntry, evict_id: str | None) -> None:
+        with self._connect() as conn:
+            if evict_id is not None:
+                conn.execute("DELETE FROM semantic_cache WHERE id = ?", (evict_id,))
+            conn.execute(
+                """
+                INSERT INTO semantic_cache (
+                    id, prompt, response, model, provider, route,
+                    tokens_used, embedding_json, created_at, expires_at,
+                    last_accessed_at, hit_count, namespace
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.id,
+                    entry.prompt,
+                    entry.response,
+                    entry.model,
+                    entry.provider,
+                    entry.route,
+                    entry.tokens_used,
+                    json.dumps(entry.embedding.tolist()),
+                    entry.created_at,
+                    entry.expires_at,
+                    entry.last_accessed_at,
+                    entry.hit_count,
+                    entry.namespace,
+                ),
+            )
+            conn.commit()
 
     async def clear(self) -> int:
         async with self._lock:
             count = len(self._entries)
             self._entries = []
             self._matrix = None
+            self._dirty_hits.clear()
             with self._connect() as conn:
                 conn.execute("DELETE FROM semantic_cache")
                 conn.commit()
@@ -308,6 +342,7 @@ class SemanticCache:
                     "route": e.route,
                     "tokens_used": e.tokens_used,
                     "hit_count": e.hit_count,
+                    "namespace": e.namespace,
                     "ttl_remaining_s": max(0, int(e.expires_at - now)),
                 }
                 for e in ordered

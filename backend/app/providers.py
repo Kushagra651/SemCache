@@ -27,28 +27,42 @@ class LLMResult:
 
 
 class CircuitBreaker:
-    """Per-provider circuit breaker: CLOSED -> OPEN after N failures -> HALF_OPEN after cooldown."""
+    """Per-provider 3-state circuit breaker: CLOSED -> OPEN after N failures -> single-probe HALF_OPEN after cooldown."""
 
     def __init__(self, failure_threshold: int = 3, recovery_seconds: float = 30.0) -> None:
         self.failure_threshold = failure_threshold
         self.recovery_seconds = recovery_seconds
         self._failures: dict[str, int] = {}
         self._opened_at: dict[str, float] = {}
+        self._half_open_in_flight: set[str] = set()
+
+    def state(self, provider: str) -> str:
+        opened = self._opened_at.get(provider)
+        if opened is None:
+            return "CLOSED"
+        if provider in self._half_open_in_flight or (time.monotonic() - opened) >= self.recovery_seconds:
+            return "HALF_OPEN"
+        return "OPEN"
 
     def allow(self, provider: str) -> bool:
         opened = self._opened_at.get(provider)
         if opened is None:
             return True
         if (time.monotonic() - opened) >= self.recovery_seconds:
-            # Allow one HALF_OPEN probe
+            # Atomic single-probe gate: allow only 1 trial request while HALF_OPEN
+            if provider in self._half_open_in_flight:
+                return False
+            self._half_open_in_flight.add(provider)
             return True
         return False
 
     def record_success(self, provider: str) -> None:
         self._failures[provider] = 0
         self._opened_at.pop(provider, None)
+        self._half_open_in_flight.discard(provider)
 
     def record_failure(self, provider: str) -> None:
+        self._half_open_in_flight.discard(provider)
         count = self._failures.get(provider, 0) + 1
         self._failures[provider] = count
         if count >= self.failure_threshold:
